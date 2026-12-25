@@ -430,7 +430,7 @@ priv fn pool_open_image_with_cache(image: [u8], busy_ms: u64, cache_cap: u64) ->
     }
 }
 
-/// The committed bytes of an in-memory pool's database. Fails `Transaction` while a transaction is open.
+/// The committed bytes of the pool's database. Fails `Transaction` while a transaction is open.
 priv fn pool_export_image(pool: Pool) -> Vec<u8> needs { std.sys.Fs } fails { sql.Error } {
     if is_poisoned(pool) { fail sql.Error.Transaction }
     let conn = acquire_writer(pool)?

@@ -298,6 +298,14 @@ test "Image opens a database's bytes, and hands them back with its changes" {
         provide { Image(first.view_of(), .{}) } {
             assert sql.scalar<i64>("SELECT count(*) FROM notes", [])? == 1
         }
+        // A file's database, copied whole.
+        let from_file: Vec<u8> = provide { Open("/snap/notes.db", .{}) } {
+            sql.exec_script("CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT NOT NULL); INSERT INTO notes(body) VALUES('filed')")?
+            Snapshot.image()?
+        }
+        provide { Image(from_file.view_of(), .{}) } {
+            assert sql.scalar<str>("SELECT body FROM notes", [])? == "filed"
+        }
         // Not a database.
         let refused: bool = try { provide { Image(b"not a database", .{}) } { false } } catch { _ => true }
         assert refused

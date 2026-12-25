@@ -70,15 +70,20 @@ pub fn Database.open_memory_rw() -> Database needs { std.sys.Fs } fails { Error 
     Database.open_memory_rw_with_key(default_hash_key())?
 }
 
-/// The committed bytes of a private database (`open_memory`, `open_memory_rw`), laid out as its
-/// main file would be: what `Database.open_memory` takes back. Fails `Usage` for a file-backed
-/// database, `Transaction` inside a transaction, and `Busy` while a statement yields rows.
+/// The bytes of the database, laid out as a main file that `Database.open_memory` or SQLite can
+/// open: what is committed, or inside a transaction what it sees. Works for a private database
+/// (`open_memory`, `open_memory_rw`) and a file-backed one (a WAL database's image reads as a
+/// rollback-journal file). Fails `Busy` while a statement yields rows, or when a file-backed
+/// database keeps changing size while it is read.
 pub fn Database.export_image(mut db: Database) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
     let none: [u8; 0] = []
-    let _ = export_volume(mut db, mut none)?
-    let out = std.bytes.Bytes.new()
-    out.push_bytes(db.session.pager.memory.bytes.view_of())
-    out.into_vec()
+    for _ in 0..3 {
+        let total = export_db_image(mut db, mut none)?
+        if total == 0 { return [] }
+        let out = std.bytes.Bytes.zeroed(total).into_vec()
+        if export_db_image(mut db, mut out[0u64..total])? == total { return out }
+    }
+    fail Error.Busy
 }
 
 /// Patch only the 12 header bytes that change on a counter/extent-only commit:
