@@ -3,8 +3,374 @@
 /// only the Darwin publisher is here, so x64 planner code never names an arm64 tenant type.
 namespace blood.emit;
 
+priv const DEV_ARM64_XCODE_SELECT_LINK: str = "/var/db/xcode_select_link"
+
+/// Compile-affecting toolchain environment variables left intact by `cc_scrubbed_env`.
+/// Each field keeps `None` (unset) distinct from `Some([])` (empty) and preserves raw bytes.
+@derive(Eq, bind.Pack)
+priv struct DevArm64CompileEnv {
+    priv sdkroot: Option<Vec<u8>>
+    priv developer_dir: Option<Vec<u8>>
+    priv toolchains: Option<Vec<u8>>
+    priv compiler_path: Option<Vec<u8>>
+    priv gcc_exec_prefix: Option<Vec<u8>>
+    priv clang_no_default_config: Option<Vec<u8>>
+    priv clang_config_path: Option<Vec<u8>>
+}
+
+/// All raw toolchain environment variables bound into `dev_arm64` provider cache keys.
+@derive(Eq, bind.Pack)
+priv struct DevArm64Env {
+    priv compile: DevArm64CompileEnv
+    priv library_path: Option<Vec<u8>>
+}
+
+/// Compile-affecting (and transitively link-affecting) identity packed into
+/// `RuntimePlan.toolchain`.
+/// Excludes `LIBRARY_PATH` and `ld` binary digests so cached provider `.o` modules survive
+/// linker-only and library-search-path changes.
+@derive(Eq, bind.Pack)
+priv struct DevArm64CompileIdentity {
+    priv base_toolchain: str
+    priv resolved_cc: str
+    priv driver_digest: blood.Hash
+    priv toolchains_clang: Option<(str, blood.Hash)>
+    priv resolved_developer_dir: Option<str>
+    priv resolved_sdk: Option<str>
+    priv env: DevArm64CompileEnv
+}
+
+/// Link-only identity packed alongside `RuntimeSource.dependencies` via `blood.codec.pack`.
+@derive(Eq, bind.Pack)
+priv struct DevArm64LinkIdentity {
+    priv ld_tools: Vec<u8>
+    priv toolchains_ld: Option<(str, blood.Hash)>
+    priv compiler_path_ld: Vec<(str, Option<blood.Hash>)>
+    priv gcc_exec_prefix_ld: Vec<(str, Option<blood.Hash>)>
+    priv library_path: Option<Vec<u8>>
+}
+
 priv fn dev_arm64_error(err: blood.dev.BackendFault) -> EmitFault {
     EmitFault.BodyGap { item: "dev-arm64", reason: blood.dev.fault_text(err) }
+}
+
+priv fn dev_arm64_env_var(name: str) -> Option<Vec<u8>> needs { std.sys.Env } {
+    match std.sys.Env.var_bytes(name) {
+        .Some(bytes) => .Some(std.bytes.Bytes.into_vec(move bytes))
+        .None => .None
+    }
+}
+
+/// Capture the 8 toolchain environment variables verbatim via `std.sys.Env.var_bytes`.
+priv fn dev_arm64_capture_env() -> DevArm64Env needs { std.sys.Env } {
+    DevArm64Env {
+        compile: DevArm64CompileEnv {
+            sdkroot: dev_arm64_env_var("SDKROOT"),
+            developer_dir: dev_arm64_env_var("DEVELOPER_DIR"),
+            toolchains: dev_arm64_env_var("TOOLCHAINS"),
+            compiler_path: dev_arm64_env_var("COMPILER_PATH"),
+            gcc_exec_prefix: dev_arm64_env_var("GCC_EXEC_PREFIX"),
+            clang_no_default_config: dev_arm64_env_var("CLANG_NO_DEFAULT_CONFIG"),
+            clang_config_path: dev_arm64_env_var("CLANG_CONFIG_PATH"),
+        },
+        library_path: dev_arm64_env_var("LIBRARY_PATH"),
+    }
+}
+
+priv fn dev_arm64_decode_utf8_env(
+    name: str,
+    raw: Option<Vec<u8>>,
+) -> str fails { blood.dev.BackendFault } {
+    let .Some(bytes) = raw else { return "" }
+    if bytes.len() == 0 { return "" }
+    let .Some(text) = (try std.bytes.to_str(bytes.view_of())).ok() else {
+        fail blood.dev.BackendFault.Io("non-UTF-8 $name")
+    }
+    text
+}
+
+priv fn dev_arm64_resolve_existing_dir(
+    path: str,
+    label: str,
+) -> str needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    let .Some(canon) = np_resolve_canon(path) else {
+        fail blood.dev.BackendFault.Io("cannot resolve $label: $path")
+    }
+    let .Some(meta) = np_stat_follow(canon) else {
+        fail blood.dev.BackendFault.Io("cannot stat $label: $canon")
+    }
+    if !(meta.kind is .Dir) {
+        fail blood.dev.BackendFault.Io("$label is not a directory: $canon")
+    }
+    canon
+}
+
+/// Resolve an optional directory path (following symlinks), returning `None` only on genuine
+/// absence (`ENOENT` or `ENOTDIR`) and failing closed on dangling links, files, or stat errors.
+priv fn dev_arm64_resolve_optional_dir(
+    path: str,
+    label: str,
+) -> Option<str> needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    let stat_buf = std.sys.zero_stat()
+    let code = std.os.lstat_code(path, mut stat_buf)
+    if code == std.os.ENOENT || code == std.os.ENOTDIR { return .None }
+    if code != 0 {
+        fail blood.dev.BackendFault.Io("cannot stat $label $path: errno $code")
+    }
+    .Some(dev_arm64_resolve_existing_dir(path, label)?)
+}
+
+/// Resolve the active developer directory from `DEVELOPER_DIR` (rejecting untrimmed or
+/// backslash-containing values that `np_darwin_tool_candidates` would normalize differently from
+/// `xcrun`) or, when unset/empty, from `select_link`.
+priv fn dev_arm64_resolve_developer_dir(
+    developer_dir: str,
+    select_link: str,
+) -> Option<str> needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    if developer_dir != "" {
+        if developer_dir != developer_dir.trim() || developer_dir.contains("\\") {
+            fail blood.dev.BackendFault.Io("unsupported DEVELOPER_DIR spelling")
+        }
+        return .Some(dev_arm64_resolve_existing_dir(developer_dir, "DEVELOPER_DIR")?)
+    }
+    dev_arm64_resolve_optional_dir(select_link, "xcode-select link")?
+}
+
+/// Zero-spawn lookup of `MacOSX.sdk` beneath a resolved developer root, following symlinks.
+/// `blood.drive_core`'s matching candidate helper is private, and `np_default_macos_sdk_dir`
+/// omits `xcode_select_link` and `Contents/Developer` layouts.
+priv fn dev_arm64_sdk_in_root(
+    root: str,
+) -> Option<str> needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    for relative in [
+        "$NP_XCODE_MACOS_SDKS_REL/MacOSX.sdk",
+        "Contents/Developer/$NP_XCODE_MACOS_SDKS_REL/MacOSX.sdk",
+        "SDKs/MacOSX.sdk",
+        "Contents/Developer/SDKs/MacOSX.sdk",
+    ] {
+        let candidate = blood.drive_core.path_join_sep(root, relative)
+        if dev_arm64_resolve_optional_dir(candidate, "macOS SDK")? is .Some(canon) {
+            return .Some(canon)
+        }
+    }
+    .None
+}
+
+priv fn dev_arm64_resolve_sdk(
+    sdkroot: str,
+    resolved_developer_dir: Option<str>,
+    resolved_cc: str,
+) -> Option<str> needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    if sdkroot != "" {
+        if sdkroot.contains("/") {
+            return .Some(dev_arm64_resolve_existing_dir(sdkroot, "SDKROOT")?)
+        }
+        if sdkroot != sdkroot.trim() || !blood.drive_core.host_tool_name_valid(sdkroot) {
+            fail blood.dev.BackendFault.Io("invalid bare SDKROOT")
+        }
+        let .Some(found) = blood.drive_core.macos_link_sdk_for(resolved_cc) else {
+            fail blood.dev.BackendFault.Io("cannot resolve bare SDKROOT: $sdkroot")
+        }
+        return .Some(dev_arm64_resolve_existing_dir(found, "SDKROOT")?)
+    }
+    if resolved_developer_dir is .Some(dev_root) {
+        if dev_arm64_sdk_in_root(dev_root)? is .Some(canon) {
+            return .Some(canon)
+        }
+    } else if np_default_macos_sdk_dir() is .Some(default_sdk) {
+        return .Some(dev_arm64_resolve_existing_dir(default_sdk, "default macOS SDK")?)
+    }
+    if std.os.macos() {
+        if blood.drive_core.macos_link_sdk_for(resolved_cc) is .Some(found) {
+            return .Some(dev_arm64_resolve_existing_dir(found, "macOS SDK")?)
+        }
+        fail blood.dev.BackendFault.Io("cannot resolve active macOS SDK")
+    }
+    .None
+}
+
+/// Resolve and hash `tool` via `xcrun --find` when `TOOLCHAINS` is non-empty on macOS, rejecting
+/// relative paths, `/usr/bin` shims, non-executable targets, and unreadable binaries.
+priv fn dev_arm64_xcrun_tool(
+    cache_dir: str,
+    tool: str,
+    shim_primary: str,
+    shim_secondary: str,
+    lane: str,
+) -> (str, blood.Hash) needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    let .Some(found) = blood.drive_core.apple_xcrun_find_opt(tool) else {
+        fail blood.dev.BackendFault.Io("cannot resolve Darwin $tool for TOOLCHAINS")
+    }
+    if !found.starts_with("/") {
+        fail blood.dev.BackendFault.Io("non-absolute Darwin $tool for TOOLCHAINS: $found")
+    }
+    let (primary_ok, primary_id) = lp_darwin_shim_fid_checked(shim_primary)
+    let (secondary_ok, secondary_id) = lp_darwin_shim_fid_checked(shim_secondary)
+    if !primary_ok || !secondary_ok
+        || !lp_is_non_shim_darwin_tool(found, primary_id, secondary_id) {
+        fail blood.dev.BackendFault.Io("Darwin $tool for TOOLCHAINS resolved to a shim")
+    }
+    let .Some(canon) = lp_resolve_darwin_driver(found) else {
+        fail blood.dev.BackendFault.Io("cannot canonicalize Darwin $tool for TOOLCHAINS")
+    }
+    if !cc_candidate_executable(canon, .Posix) {
+        fail blood.dev.BackendFault.Io("Darwin $tool for TOOLCHAINS is not executable")
+    }
+    let .Some(digest) = tool_content(cache_dir, canon, lane) else {
+        fail blood.dev.BackendFault.Io("cannot hash Darwin $tool for TOOLCHAINS")
+    }
+    (canon, digest)
+}
+
+priv fn dev_arm64_compiler_path_ld_candidates(compiler_path: str) -> Vec<str> {
+    if compiler_path == "" { return [] }
+    let out: Vec<str> = []
+    for part in compiler_path.split(":") {
+        let dir = if part == "" { "." } else { part.clone() }
+        out.push(blood.drive_core.path_join_sep(dir, "ld"))
+        if part != "" && !part.ends_with("/") {
+            out.push("${part}ld")
+        }
+    }
+    out
+}
+
+priv fn dev_arm64_gcc_prefix_ld_candidates(prefix: str) -> Vec<str> {
+    if prefix == "" { return [] }
+    let out: Vec<str> = ["${prefix}ld"]
+    if !prefix.ends_with("/") {
+        out.push(blood.drive_core.path_join_sep(prefix, "ld"))
+    }
+    out
+}
+
+/// Hash one `COMPILER_PATH` or `GCC_EXEC_PREFIX` `ld` candidate. Returns `None` when genuinely
+/// absent or non-executable (skipped by driver lookup), and fails closed on stat errors, empty or
+/// non-regular entries, dangling symlinks, or unreadable executables.
+priv fn dev_arm64_probe_ld_candidate(
+    cache_dir: str,
+    candidate: str,
+    lane: str,
+) -> Option<blood.Hash> needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    let stat_buf = std.sys.zero_stat()
+    let code = std.os.lstat_code(candidate, mut stat_buf)
+    if code == std.os.ENOENT || code == std.os.ENOTDIR { return .None }
+    if code != 0 {
+        fail blood.dev.BackendFault.Io("cannot stat linker candidate $candidate: errno $code")
+    }
+    if lp_stat_nonempty_regular(candidate) is .None {
+        fail blood.dev.BackendFault.Io("invalid linker candidate: $candidate")
+    }
+    if !cc_candidate_executable(candidate, .Posix) { return .None }
+    let .Some(digest) = tool_content(cache_dir, candidate, lane) else {
+        fail blood.dev.BackendFault.Io("cannot hash linker candidate: $candidate")
+    }
+    .Some(digest)
+}
+
+priv fn dev_arm64_probe_prefix_ld(
+    cache_dir: str,
+    candidates: Vec<str>,
+    lane_prefix: str,
+) -> Vec<(str, Option<blood.Hash>)> needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    let out: Vec<(str, Option<blood.Hash>)> = []
+    for index in 0..candidates.len() {
+        let candidate = candidates[index]
+        let digest = dev_arm64_probe_ld_candidate(cache_dir, candidate, "$lane_prefix-$index")?
+        out.push((candidate.clone(), digest))
+    }
+    out
+}
+
+/// Bind the resolved Darwin driver, `ld64` candidates, active developer directory, resolved SDK
+/// path, and raw toolchain environment variables into `(toolchain, dependencies)` using injective
+/// `bind.Pack` encoding (no new hash domain and no `stat` metadata in the key).
+priv fn dev_arm64_bind_provider_identity_in(
+    cache_dir: str,
+    clang: str,
+    toolchain: str,
+    move dependencies: Vec<u8>,
+    select_link: str,
+    move env: DevArm64Env,
+) -> (str, Vec<u8>) needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    if toolchain == "" {
+        fail blood.dev.BackendFault.InvalidIr("empty runtime toolchain identity")
+    }
+    let sdkroot = dev_arm64_decode_utf8_env("SDKROOT", env.compile.sdkroot)?
+    let developer_dir = dev_arm64_decode_utf8_env("DEVELOPER_DIR", env.compile.developer_dir)?
+    let toolchains = dev_arm64_decode_utf8_env("TOOLCHAINS", env.compile.toolchains)?
+    let compiler_path = dev_arm64_decode_utf8_env("COMPILER_PATH", env.compile.compiler_path)?
+    let gcc_exec_prefix = dev_arm64_decode_utf8_env(
+        "GCC_EXEC_PREFIX", env.compile.gcc_exec_prefix,
+    )?
+    let resolved_developer_dir = dev_arm64_resolve_developer_dir(developer_dir, select_link)?
+    let .Some(resolved_cc) = np_resolve_cc_no_xcrun(clang) else {
+        fail blood.dev.BackendFault.Io("cannot resolve Darwin driver: $clang")
+    }
+    if !cc_candidate_executable(resolved_cc, .Posix) {
+        fail blood.dev.BackendFault.Io("Darwin driver is not executable: $resolved_cc")
+    }
+    let .Some(driver_digest) = tool_content(cache_dir, resolved_cc, "clang") else {
+        fail blood.dev.BackendFault.Io("cannot hash Darwin driver: $resolved_cc")
+    }
+    let resolved_sdk = dev_arm64_resolve_sdk(sdkroot, resolved_developer_dir, resolved_cc)?
+    let ld_bytes = std.bytes.Bytes.new()
+    if !lp_hash_darwin_tools(cache_dir, resolved_cc, "ld", mut ld_bytes) {
+        fail blood.dev.BackendFault.Io("cannot resolve or hash Darwin ld for $resolved_cc")
+    }
+    let toolchains_clang: Option<(str, blood.Hash)> = .None
+    let toolchains_ld: Option<(str, blood.Hash)> = .None
+    if std.os.macos() && toolchains != "" {
+        toolchains_clang = .Some(dev_arm64_xcrun_tool(
+            cache_dir, "clang", "/usr/bin/clang", "/usr/bin/cc", "darwin-clang-toolchains",
+        )?)
+        toolchains_ld = .Some(dev_arm64_xcrun_tool(
+            cache_dir, "ld", "/usr/bin/ld", "/usr/bin/libtool", "darwin-ld-toolchains",
+        )?)
+    }
+    let compiler_path_ld = dev_arm64_probe_prefix_ld(
+        cache_dir, dev_arm64_compiler_path_ld_candidates(compiler_path), "darwin-ld-cp",
+    )?
+    let gcc_exec_prefix_ld = dev_arm64_probe_prefix_ld(
+        cache_dir, dev_arm64_gcc_prefix_ld_candidates(gcc_exec_prefix), "darwin-ld-gcc",
+    )?
+    let compile_id = DevArm64CompileIdentity {
+        base_toolchain: toolchain.clone(),
+        resolved_cc,
+        driver_digest,
+        toolchains_clang,
+        resolved_developer_dir,
+        resolved_sdk,
+        env: move env.compile,
+    }
+    let link_id = DevArm64LinkIdentity {
+        ld_tools: std.bytes.Bytes.into_vec(move ld_bytes),
+        toolchains_ld,
+        compiler_path_ld,
+        gcc_exec_prefix_ld,
+        library_path: move env.library_path,
+    }
+    let packed_compile = blood.codec.pack(compile_id)
+    let bound_toolchain = std.enc.hex_str(packed_compile.view_of())
+    let link_pair = (move dependencies, move link_id)
+    let bound_dependencies = blood.codec.pack(link_pair)
+    (bound_toolchain, bound_dependencies)
+}
+
+priv fn dev_arm64_bind_provider_identity(
+    clang: str,
+    toolchain: str,
+    move dependencies: Vec<u8>,
+) -> (str, Vec<u8>) needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    let env = provide { std.sys.SystemEnv } { dev_arm64_capture_env() }
+    dev_arm64_bind_provider_identity_in(
+        emit_toolchain_cache_dir(),
+        clang,
+        toolchain,
+        move dependencies,
+        DEV_ARM64_XCODE_SELECT_LINK,
+        move env,
+    )?
 }
 
 /// Hold dev_lock for this stream. Return the published image for dev_commit;
@@ -25,7 +391,14 @@ pub fn dev_cold(move plan: DevPlan, path: str, move request: DevCold, planner_st
             (staged.objects, dir)
         }
     }
-    let provider = blood.dev_arm64.provision(request.cache, move source, request.clang, request.toolchain, request.workers, request.native_pin)?
+    let raw_dependencies = std.mem.replace(mut source.dependencies, [])
+    let (toolchain, dependencies) = dev_arm64_bind_provider_identity(
+        request.clang, request.toolchain, move raw_dependencies,
+    )?
+    source.dependencies = dependencies
+    let provider = blood.dev_arm64.provision(
+        request.cache, move source, request.clang, toolchain, request.workers, request.native_pin,
+    )?
     let image = blood.dev_arm64.publish_objects(units, provider, path)?
     .Some(DevIndex { image, directory, version: DevVersion { planner_stamp }, state: DevEmpty {} })
 }

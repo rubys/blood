@@ -1,0 +1,596 @@
+/// Tests for `dev_arm64` provider cache-key identity binding in `publication.blood`.
+namespace blood.emit
+
+priv fn pub_test_env_names() -> Vec<str> {
+    [
+        "PATH", "BLOOD_CACHE_DIR", "BLOOD_VERIFY",
+        "SDKROOT", "DEVELOPER_DIR", "TOOLCHAINS", "LIBRARY_PATH",
+        "COMPILER_PATH", "GCC_EXEC_PREFIX", "CLANG_NO_DEFAULT_CONFIG", "CLANG_CONFIG_PATH",
+    ]
+}
+
+priv fn pub_test_save_env(names: Vec<str>) -> Vec<(str, Option<str>)> needs { std.os.Libc } {
+    let saved: Vec<(str, Option<str>)> = []
+    for name in names {
+        let current = provide { std.sys.SystemEnv } { std.sys.Env.var(name) }
+        saved.push((name.clone(), current))
+    }
+    saved
+}
+
+priv fn pub_test_restore_env(saved: Vec<(str, Option<str>)>) needs { std.os.Libc } {
+    for (name, previous) in saved {
+        match previous {
+            .Some(value) => blood.drive_core.host_setenv(name, value)
+            .None => blood.drive_core.host_unsetenv(name)
+        }
+    }
+}
+
+priv fn pub_test_isolate_env(
+    root: str,
+) needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let empty_path = "$root/empty-path"
+    let cache_home = "$root/cache-home"
+    std.sys.Fs.make_dir_all(empty_path)?
+    std.sys.Fs.make_dir_all(cache_home)?
+    for name in pub_test_env_names() {
+        blood.drive_core.host_unsetenv(name)
+    }
+    blood.drive_core.host_setenv("PATH", empty_path)
+    blood.drive_core.host_setenv("BLOOD_CACHE_DIR", cache_home)
+}
+
+priv fn pub_test_temp_dir(prefix: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let base = provide { std.sys.SystemEnv } { std.sys.temp_dir() }
+    std.os.temp_dir(base, prefix)?
+}
+
+priv fn pub_test_write_mode(
+    path: str,
+    body: str,
+    mode: u32,
+) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(body))?
+    let fd = std.os.open(path, std.os.O_RDONLY, 0)?
+    defer std.os.close_quiet(move fd)
+    std.os.fchmod(fd.borrow().raw_fd(), mode)?
+}
+
+priv fn pub_test_make_dev_dir(
+    root: str,
+    ld_body: str,
+    sdk_leaf: str,
+) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/usr/bin")?
+    std.sys.Fs.make_dir_all("$root/SDKs/$sdk_leaf")?
+    pub_test_write_mode("$root/usr/bin/ld", ld_body, 0o755)?
+    std.os.symlink(sdk_leaf, "$root/SDKs/MacOSX.sdk")?
+}
+
+priv fn pub_test_relink(target: str, link: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let _ = try std.os.Libc.unlink(link)
+    std.os.symlink(target, link)?
+}
+
+priv fn pub_test_capture_single(
+    name: str,
+    value: Option<Vec<u8>>,
+) -> DevArm64Env fails { std.Malformed } {
+    let map = std.sys.EnvMap.empty()
+    if value is .Some(bytes) {
+        let key = std.bytes.of_str(name)
+        map = map.set_bytes(key.view_of(), bytes.view_of())?
+    }
+    provide { std.sys.Env.Fixed(move map) } { dev_arm64_capture_env() }
+}
+
+priv fn pub_test_bind_live(
+    cache_dir: str,
+    clang: str,
+    toolchain: str,
+    move dependencies: Vec<u8>,
+    select_link: str,
+) -> (str, Vec<u8>) needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    let env = provide { std.sys.SystemEnv } { dev_arm64_capture_env() }
+    dev_arm64_bind_provider_identity_in(
+        cache_dir, clang, toolchain, move dependencies, select_link, move env,
+    )?
+}
+
+priv fn pub_test_assert_distinct<T: Eq>(values: [T]) {
+    for i in 0..values.len() {
+        for j in (i + 1)..values.len() {
+            assert values[i] != values[j]
+        }
+    }
+}
+
+priv fn pub_test_hash(seed: u64) -> blood.Hash {
+    blood.Hash { a: seed, b: seed * 3 + 1, c: seed * 7 + 5, d: seed * 13 + 11 }
+}
+
+priv fn pub_test_cold_request(
+    target: str,
+    cache: str,
+    clang: str,
+    toolchain: str,
+    emitter: compiler.UnitEmitterId,
+) -> DevCold {
+    let source = blood.dev.RuntimeSource {
+        rt: compiler.RtInput {
+            target: target.clone(),
+            arena_capacity_bytes: 1048576,
+            unchecked_bounds: false,
+        },
+        helpers: [],
+        dependencies: [],
+        bridges: [],
+    }
+    DevCold {
+        source,
+        emitter: emitter.clone(),
+        cache: cache.clone(),
+        clang: clang.clone(),
+        toolchain: toolchain.clone(),
+        workers: 1,
+    }
+}
+
+test "dev_arm64_capture_env distinguishes unset, empty, UTF-8, and non-UTF-8 for all 8 vars" {
+    let names: Vec<str> = [
+        "SDKROOT", "DEVELOPER_DIR", "TOOLCHAINS", "LIBRARY_PATH",
+        "COMPILER_PATH", "GCC_EXEC_PREFIX", "CLANG_NO_DEFAULT_CONFIG", "CLANG_CONFIG_PATH",
+    ]
+    let baseline = pub_test_capture_single("SDKROOT", .None)?
+    for name in names {
+        let states: Vec<Option<Vec<u8>>> = [
+            .None,
+            .Some([]),
+            .Some(std.bytes.of_str("alpha")),
+            .Some([0xff, 0x80]),
+            .Some([0xff, 0x81]),
+        ]
+        let packed: Vec<Vec<u8>> = []
+        for state in states {
+            let captured = pub_test_capture_single(name, state.clone())?
+            if state is .Some(_) {
+                if name == "LIBRARY_PATH" {
+                    assert captured.compile == baseline.compile
+                    assert captured.library_path != baseline.library_path
+                } else {
+                    assert captured.compile != baseline.compile
+                    assert captured.library_path == baseline.library_path
+                }
+            }
+            packed.push(blood.codec.pack(captured))
+        }
+        pub_test_assert_distinct(packed.view_of())
+    }
+}
+
+test "dev_arm64 provider identity binds driver, ld64, SDK, and splits compile vs link keys" {
+    if std.os.target() is .Wasm || std.os.target() is .Windows { return }
+    provide { std.os.Libc, std.sys.Host } {
+        let saved = pub_test_save_env(pub_test_env_names())
+        defer pub_test_restore_env(saved)
+        let root = pub_test_temp_dir("blood-pub-id")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        pub_test_isolate_env(root)?
+
+        let cache_dir = "$root/tc-cache"
+        let bin_dir = "$root/bin"
+        std.sys.Fs.make_dir_all(bin_dir)?
+        let clang = "$bin_dir/clang"
+        let sibling_ld = "$bin_dir/ld"
+        pub_test_write_mode(clang, "#!/bin/sh\n# clang-v1\n", 0o755)?
+        pub_test_write_mode(sibling_ld, "#!/bin/sh\n# ld-v1\n", 0o755)?
+
+        let dev_a = "$root/dev_a"
+        let dev_b = "$root/dev_b"
+        pub_test_make_dev_dir(dev_a, "#!/bin/sh\n# dev-a-ld-v1\n", "MacOSX15.2.sdk")?
+        pub_test_make_dev_dir(dev_b, "#!/bin/sh\n# dev-b-ld-v1\n", "MacOSX15.4.sdk")?
+        let select_link = "$root/xcode_select_link"
+        std.os.symlink(dev_a, select_link)?
+
+        // Deterministic across repeated calls; base toolchain and dependencies stay framed.
+        let (base_tc, base_deps) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        let (again_tc, again_deps) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        assert base_tc == again_tc && base_deps == again_deps && base_tc != ""
+        let (v2_tc, v2_deps) = pub_test_bind_live(cache_dir, clang, "v2", [], select_link)?
+        assert v2_tc != base_tc && v2_deps == base_deps
+        let (d1_tc, d1_deps) = pub_test_bind_live(cache_dir, clang, "v1", [1, 2], select_link)?
+        let (d2_tc, d2_deps) = pub_test_bind_live(
+            cache_dir, clang, "v1", [1, 2, 3], select_link,
+        )?
+        assert d1_tc == base_tc && d2_tc == base_tc
+        pub_test_assert_distinct([base_deps.clone(), d1_deps, d2_deps])
+
+        // Sibling ld content change moves only link dependencies; cached .o toolchain stays intact.
+        pub_test_write_mode(sibling_ld, "#!/bin/sh\n# ld-v2-updated\n", 0o755)?
+        let (ld2_tc, ld2_deps) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        assert ld2_tc == base_tc && ld2_deps != base_deps
+
+        // Driver binary content change moves the compile toolchain key.
+        pub_test_write_mode(clang, "#!/bin/sh\n# clang-v2-updated\n", 0o755)?
+        let (cc2_tc, _) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        assert cc2_tc != base_tc
+
+        // LIBRARY_PATH distinguishes unset, empty, and values without invalidating .o keys.
+        let (lp_unset_tc, lp_unset_deps) = pub_test_bind_live(
+            cache_dir, clang, "v1", [], select_link,
+        )?
+        blood.drive_core.host_setenv("LIBRARY_PATH", "")
+        let (lp_empty_tc, lp_empty_deps) = pub_test_bind_live(
+            cache_dir, clang, "v1", [], select_link,
+        )?
+        blood.drive_core.host_setenv("LIBRARY_PATH", "/lib/a")
+        let (lp_a_tc, lp_a_deps) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        blood.drive_core.host_setenv("LIBRARY_PATH", "/lib/b")
+        let (lp_b_tc, lp_b_deps) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        blood.drive_core.host_unsetenv("LIBRARY_PATH")
+        assert lp_empty_tc == lp_unset_tc && lp_a_tc == lp_unset_tc && lp_b_tc == lp_unset_tc
+        pub_test_assert_distinct([lp_unset_deps, lp_empty_deps, lp_a_deps, lp_b_deps])
+
+        // CLANG_NO_DEFAULT_CONFIG and CLANG_CONFIG_PATH move the compile key only.
+        for name in ["CLANG_NO_DEFAULT_CONFIG", "CLANG_CONFIG_PATH"] {
+            let (u_tc, u_deps) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+            blood.drive_core.host_setenv(name, "")
+            let (e_tc, e_deps) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+            blood.drive_core.host_setenv(name, "one")
+            let (a_tc, a_deps) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+            blood.drive_core.host_setenv(name, "two")
+            let (b_tc, b_deps) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+            blood.drive_core.host_unsetenv(name)
+            pub_test_assert_distinct([u_tc, e_tc, a_tc, b_tc])
+            assert e_deps == u_deps && a_deps == u_deps && b_deps == u_deps
+        }
+
+        // TOOLCHAINS distinguishes unset, empty, and distinct values; on macOS, non-empty also
+        // resolves clang and ld through xcrun (failing closed when xcrun cannot resolve them).
+        let (tc_unset, _) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        blood.drive_core.host_setenv("TOOLCHAINS", "")
+        let (tc_empty, _) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        blood.drive_core.host_setenv("TOOLCHAINS", "tc-a")
+        let (tc_a, _) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        blood.drive_core.host_setenv("TOOLCHAINS", "tc-b")
+        let (tc_b, _) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        pub_test_assert_distinct([tc_unset, tc_empty, tc_a, tc_b])
+        if std.os.macos() {
+            blood.drive_core.host_setenv("DEVELOPER_DIR", dev_a)
+            let bad_tc = try pub_test_bind_live(cache_dir, clang, "v1", [], select_link)
+            assert bad_tc is .Err(.Io(_))
+            blood.drive_core.host_unsetenv("DEVELOPER_DIR")
+        }
+        blood.drive_core.host_unsetenv("TOOLCHAINS")
+
+        // xcode_select_link retargeting, absence, and MacOSX.sdk symlink retargeting.
+        let (sel_a, _) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        pub_test_relink(dev_b, select_link)?
+        let (sel_b, _) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        let (sel_none, _) = pub_test_bind_live(
+            cache_dir, clang, "v1", [], "$root/absent_select_link",
+        )?
+        pub_test_assert_distinct([sel_a.clone(), sel_b, sel_none])
+
+        pub_test_relink(dev_a, select_link)?
+        std.sys.Fs.make_dir_all("$dev_a/SDKs/MacOSX15.5.sdk")?
+        pub_test_relink("MacOSX15.5.sdk", "$dev_a/SDKs/MacOSX.sdk")?
+        let (sel_a_new_sdk, _) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        assert sel_a_new_sdk != sel_a
+
+        // Dangling xcode_select_link fails closed unless an explicit DEVELOPER_DIR overrides it.
+        pub_test_relink("$root/does-not-exist", select_link)?
+        assert (try pub_test_bind_live(cache_dir, clang, "v1", [], select_link)) is .Err(.Io(_))
+        blood.drive_core.host_setenv("DEVELOPER_DIR", dev_a)
+        let (dd_a_tc, dd_a_deps) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        pub_test_relink(dev_a, select_link)?
+
+        // DEVELOPER_DIR unset vs empty vs dev_a vs dev_b, symlink retarget, and in-place ld update.
+        blood.drive_core.host_unsetenv("DEVELOPER_DIR")
+        let (dd_unset_tc, _) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        blood.drive_core.host_setenv("DEVELOPER_DIR", "")
+        let (dd_empty_tc, _) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        blood.drive_core.host_setenv("DEVELOPER_DIR", dev_b)
+        let (dd_b_tc, dd_b_deps) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        pub_test_assert_distinct([dd_unset_tc, dd_empty_tc, dd_a_tc.clone(), dd_b_tc])
+        assert dd_a_deps != dd_b_deps
+
+        let dev_link = "$root/dev_link"
+        std.os.symlink(dev_a, dev_link)?
+        blood.drive_core.host_setenv("DEVELOPER_DIR", dev_link)
+        let (dl_a_tc, _) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        pub_test_relink(dev_b, dev_link)?
+        let (dl_b_tc, _) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        assert dl_a_tc != dl_b_tc
+
+        blood.drive_core.host_setenv("DEVELOPER_DIR", dev_a)
+        pub_test_write_mode("$dev_a/usr/bin/ld", "#!/bin/sh\n# dev-a-ld-v2-updated\n", 0o755)?
+        let (dd_a2_tc, dd_a2_deps) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        assert dd_a2_tc == dd_a_tc && dd_a2_deps != dd_a_deps
+        blood.drive_core.host_unsetenv("DEVELOPER_DIR")
+
+        // SDKROOT unset vs empty vs path A vs path B, plus symlink retargeting.
+        let sdk_a = "$root/sdk_a"
+        let sdk_b = "$root/sdk_b"
+        let sdk_link = "$root/sdk_link"
+        std.sys.Fs.make_dir_all(sdk_a)?
+        std.sys.Fs.make_dir_all(sdk_b)?
+        let (sr_unset, _) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        blood.drive_core.host_setenv("SDKROOT", "")
+        let (sr_empty, _) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        blood.drive_core.host_setenv("SDKROOT", sdk_a)
+        let (sr_a, _) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        blood.drive_core.host_setenv("SDKROOT", sdk_b)
+        let (sr_b, _) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        pub_test_assert_distinct([sr_unset, sr_empty, sr_a, sr_b])
+
+        std.os.symlink(sdk_a, sdk_link)?
+        blood.drive_core.host_setenv("SDKROOT", sdk_link)
+        let (sl_a, _) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        pub_test_relink(sdk_b, sdk_link)?
+        let (sl_b, _) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        assert sl_a != sl_b
+    }
+}
+
+test "dev_arm64 provider identity tracks prefix ld shadowing, non-UTF-8, and fails closed" {
+    if std.os.target() is .Wasm || std.os.target() is .Windows { return }
+    provide { std.os.Libc, std.sys.Host } {
+        let saved = pub_test_save_env(pub_test_env_names())
+        defer pub_test_restore_env(saved)
+        let root = pub_test_temp_dir("blood-pub-pfx")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        pub_test_isolate_env(root)?
+
+        let cache_dir = "$root/tc-cache"
+        let bin_dir = "$root/bin"
+        std.sys.Fs.make_dir_all(bin_dir)?
+        let clang = "$bin_dir/clang"
+        pub_test_write_mode(clang, "#!/bin/sh\n# clang\n", 0o755)?
+        pub_test_write_mode("$bin_dir/ld", "#!/bin/sh\n# ld\n", 0o755)?
+        let dev_ok = "$root/dev_ok"
+        pub_test_make_dev_dir(dev_ok, "#!/bin/sh\n# dev-ld\n", "MacOSX15.2.sdk")?
+        let select_link = "$root/xcode_select_link"
+        std.os.symlink(dev_ok, select_link)?
+
+        // COMPILER_PATH: unset vs empty vs dirs, non-exec -> exec -> updated ld, and file prefix.
+        let cp_a = "$root/cp_a"
+        let cp_b = "$root/cp_b"
+        std.sys.Fs.make_dir_all(cp_a)?
+        std.sys.Fs.make_dir_all(cp_b)?
+        let (cp_u, _) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        blood.drive_core.host_setenv("COMPILER_PATH", "")
+        let (cp_e, _) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        blood.drive_core.host_setenv("COMPILER_PATH", cp_a)
+        let (cp_a_tc, cp_absent_deps) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        blood.drive_core.host_setenv("COMPILER_PATH", cp_b)
+        let (cp_b_tc, _) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        pub_test_assert_distinct([cp_u, cp_e, cp_a_tc.clone(), cp_b_tc])
+
+        blood.drive_core.host_setenv("COMPILER_PATH", cp_a)
+        pub_test_write_mode("$cp_a/ld", "#!/bin/sh\n# cp-ld-v1\n", 0o644)?
+        let (cp_noexec_tc, cp_noexec_deps) = pub_test_bind_live(
+            cache_dir, clang, "v1", [], select_link,
+        )?
+        assert cp_noexec_tc == cp_a_tc && cp_noexec_deps == cp_absent_deps
+        pub_test_write_mode("$cp_a/ld", "#!/bin/sh\n# cp-ld-v1\n", 0o755)?
+        let (cp_v1_tc, cp_v1_deps) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        pub_test_write_mode("$cp_a/ld", "#!/bin/sh\n# cp-ld-v2-updated\n", 0o755)?
+        let (cp_v2_tc, cp_v2_deps) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        assert cp_v1_tc == cp_a_tc && cp_v2_tc == cp_a_tc
+        pub_test_assert_distinct([cp_absent_deps, cp_v1_deps, cp_v2_deps])
+
+        let pfx_dir = "$root/pfx"
+        std.sys.Fs.make_dir_all(pfx_dir)?
+        blood.drive_core.host_setenv("COMPILER_PATH", "$pfx_dir/cross-")
+        pub_test_write_mode("$pfx_dir/cross-ld", "#!/bin/sh\n# pfx-v1\n", 0o755)?
+        let (pfx1_tc, pfx1_deps) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        pub_test_write_mode("$pfx_dir/cross-ld", "#!/bin/sh\n# pfx-v2-updated\n", 0o755)?
+        let (pfx2_tc, pfx2_deps) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        assert pfx1_tc == pfx2_tc && pfx1_deps != pfx2_deps
+
+        // Empty or dangling COMPILER_PATH ld fails closed.
+        let cp_bad = "$root/cp_bad"
+        std.sys.Fs.make_dir_all(cp_bad)?
+        pub_test_write_mode("$cp_bad/ld", "", 0o755)?
+        blood.drive_core.host_setenv("COMPILER_PATH", cp_bad)
+        assert (try pub_test_bind_live(cache_dir, clang, "v1", [], select_link)) is .Err(.Io(_))
+        pub_test_relink("$root/missing-ld", "$cp_bad/ld")?
+        assert (try pub_test_bind_live(cache_dir, clang, "v1", [], select_link)) is .Err(.Io(_))
+        blood.drive_core.host_unsetenv("COMPILER_PATH")
+
+        // GCC_EXEC_PREFIX: unset vs empty vs prefixes, and in-place ld update.
+        let gcc_a = "$root/gcc_a"
+        let gcc_b = "$root/gcc_b"
+        std.sys.Fs.make_dir_all(gcc_a)?
+        std.sys.Fs.make_dir_all(gcc_b)?
+        let (g_u, _) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        blood.drive_core.host_setenv("GCC_EXEC_PREFIX", "")
+        let (g_e, _) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        blood.drive_core.host_setenv("GCC_EXEC_PREFIX", "$gcc_a/")
+        pub_test_write_mode("$gcc_a/ld", "#!/bin/sh\n# gcc-v1\n", 0o755)?
+        let (g_a_tc, g_a1_deps) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        pub_test_write_mode("$gcc_a/ld", "#!/bin/sh\n# gcc-v2-updated\n", 0o755)?
+        let (g_a2_tc, g_a2_deps) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        blood.drive_core.host_setenv("GCC_EXEC_PREFIX", "$gcc_b/")
+        let (g_b_tc, _) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        blood.drive_core.host_unsetenv("GCC_EXEC_PREFIX")
+        assert g_a2_tc == g_a_tc && g_a1_deps != g_a2_deps
+        pub_test_assert_distinct([g_u, g_e, g_a_tc, g_b_tc])
+
+        // Non-UTF-8 raw bytes: opaque vars stay distinct; path-probed vars fail closed.
+        let (clean_tc, clean_deps) = pub_test_bind_live(cache_dir, clang, "v1", [], select_link)?
+        let env_lp1 = pub_test_capture_single("LIBRARY_PATH", .Some([0xff, 0x80]))?
+        let env_lp2 = pub_test_capture_single("LIBRARY_PATH", .Some([0xff, 0x81]))?
+        let (lp1_tc, lp1_deps) = dev_arm64_bind_provider_identity_in(
+            cache_dir, clang, "v1", [], select_link, move env_lp1,
+        )?
+        let (lp2_tc, lp2_deps) = dev_arm64_bind_provider_identity_in(
+            cache_dir, clang, "v1", [], select_link, move env_lp2,
+        )?
+        assert lp1_tc == clean_tc && lp2_tc == clean_tc
+        pub_test_assert_distinct([clean_deps, lp1_deps, lp2_deps])
+
+        for name in ["CLANG_NO_DEFAULT_CONFIG", "CLANG_CONFIG_PATH"] {
+            let env_raw = pub_test_capture_single(name, .Some([0xff, 0x80]))?
+            let (raw_tc, _) = dev_arm64_bind_provider_identity_in(
+                cache_dir, clang, "v1", [], select_link, move env_raw,
+            )?
+            assert raw_tc != clean_tc
+        }
+        for name in ["SDKROOT", "DEVELOPER_DIR", "TOOLCHAINS", "COMPILER_PATH", "GCC_EXEC_PREFIX"] {
+            let env_bad = pub_test_capture_single(name, .Some([0xff, 0x80]))?
+            let res = try dev_arm64_bind_provider_identity_in(
+                cache_dir, clang, "v1", [], select_link, move env_bad,
+            )
+            assert res is .Err(.Io(_))
+        }
+
+        // Empty toolchain, missing/non-exec driver, invalid SDKROOT, and bad DEVELOPER_DIR.
+        let blank_tc = try pub_test_bind_live(cache_dir, clang, "", [], select_link)
+        assert blank_tc is .Err(.InvalidIr(_))
+        let missing_cc = "$root/no-such-clang"
+        let missing_res = try pub_test_bind_live(cache_dir, missing_cc, "v1", [], select_link)
+        assert missing_res is .Err(.Io(_))
+        let noexec_cc = "$root/noexec-clang"
+        pub_test_write_mode(noexec_cc, "#!/bin/sh\n", 0o644)?
+        assert (try pub_test_bind_live(cache_dir, noexec_cc, "v1", [], select_link)) is .Err(.Io(_))
+
+        let plain_file = "$root/plain-file"
+        pub_test_write_mode(plain_file, "not a dir\n", 0o644)?
+        let dangling_sdk = "$root/dangling-sdk"
+        std.os.symlink("$root/missing-sdk", dangling_sdk)?
+        for bad_sdk in [
+            "$root/missing-sdk", dangling_sdk, plain_file.clone(), "   ", "no_such_blood_sdk",
+        ] {
+            blood.drive_core.host_setenv("SDKROOT", bad_sdk)
+            assert (try pub_test_bind_live(cache_dir, clang, "v1", [], select_link)) is .Err(.Io(_))
+        }
+        blood.drive_core.host_unsetenv("SDKROOT")
+
+        let dev_no_ld = "$root/dev_no_ld"
+        let dev_zero_ld = "$root/dev_zero_ld"
+        let dev_dangling_ld = "$root/dev_dangling_ld"
+        std.sys.Fs.make_dir_all("$dev_no_ld/usr/bin")?
+        std.sys.Fs.make_dir_all("$dev_no_ld/SDKs/MacOSX.sdk")?
+        std.sys.Fs.make_dir_all("$dev_zero_ld/usr/bin")?
+        std.sys.Fs.make_dir_all("$dev_zero_ld/SDKs/MacOSX.sdk")?
+        pub_test_write_mode("$dev_zero_ld/usr/bin/ld", "", 0o755)?
+        std.sys.Fs.make_dir_all("$dev_dangling_ld/usr/bin")?
+        std.sys.Fs.make_dir_all("$dev_dangling_ld/SDKs/MacOSX.sdk")?
+        std.os.symlink("$root/missing-ld", "$dev_dangling_ld/usr/bin/ld")?
+        for bad_dev in [
+            "$root/missing-dev", plain_file, " $dev_ok", "$dev_ok\\sub",
+            dev_no_ld, dev_zero_ld, dev_dangling_ld,
+        ] {
+            blood.drive_core.host_setenv("DEVELOPER_DIR", bad_dev)
+            assert (try pub_test_bind_live(cache_dir, clang, "v1", [], select_link)) is .Err(.Io(_))
+        }
+        blood.drive_core.host_unsetenv("DEVELOPER_DIR")
+
+        if (try blood.dev.checked_worker_uid()).ok() is .Some(uid) && uid != 0 {
+            let dev_unreadable = "$root/dev_unreadable"
+            std.sys.Fs.make_dir_all("$dev_unreadable/usr/bin")?
+            std.sys.Fs.make_dir_all("$dev_unreadable/SDKs/MacOSX.sdk")?
+            pub_test_write_mode("$dev_unreadable/usr/bin/ld", "#!/bin/sh\n# secret\n", 0o111)?
+            blood.drive_core.host_setenv("DEVELOPER_DIR", dev_unreadable)
+            assert (try pub_test_bind_live(cache_dir, clang, "v1", [], select_link)) is .Err(.Io(_))
+            blood.drive_core.host_unsetenv("DEVELOPER_DIR")
+
+            let cp_unreadable = "$root/cp_unreadable"
+            std.sys.Fs.make_dir_all(cp_unreadable)?
+            pub_test_write_mode("$cp_unreadable/ld", "#!/bin/sh\n# secret\n", 0o111)?
+            blood.drive_core.host_setenv("COMPILER_PATH", cp_unreadable)
+            assert (try pub_test_bind_live(cache_dir, clang, "v1", [], select_link)) is .Err(.Io(_))
+            blood.drive_core.host_unsetenv("COMPILER_PATH")
+        }
+    }
+}
+
+test "dev_cold preserves declines and fails closed before creating the provider cache" {
+    if std.os.target() is .Wasm || std.os.target() is .Windows { return }
+    provide { std.os.Libc, std.sys.Host } {
+        let saved = pub_test_save_env(pub_test_env_names())
+        defer pub_test_restore_env(saved)
+        let root = pub_test_temp_dir("blood-pub-cold")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        pub_test_isolate_env(root)?
+
+        let emitter = compiler.unit_emitter_id_from_bytes([1], "dev")?
+        let cache = "$root/provider-cache"
+        let out = "$root/program"
+        let missing_cc = "$root/missing-clang"
+        let graph = DevGraphStamps { provider_stamp: pub_test_hash(1), changes: [] }
+
+        let linux_req = pub_test_cold_request(
+            "x86_64-unknown-linux-gnu", cache, missing_cc, "fixture", emitter,
+        )
+        let linux_plan = DevPlan.Projected {
+            objects: [], directory: DevDirectory { provider: pub_test_hash(1) },
+        }
+        assert dev_cold(move linux_plan, out, move linux_req, pub_test_hash(2))? is .None
+
+        let empty_req = pub_test_cold_request(
+            "aarch64-apple-darwin", cache, missing_cc, "fixture", emitter,
+        )
+        let empty_plan = DevPlan.Units { inputs: [], graph }
+        assert dev_cold(move empty_plan, out, move empty_req, pub_test_hash(3))? is .None
+
+        let blank_tc_req = pub_test_cold_request(
+            "aarch64-apple-darwin", cache, missing_cc, "", emitter,
+        )
+        let blank_tc_plan = DevPlan.Projected {
+            objects: [], directory: DevDirectory { provider: pub_test_hash(1) },
+        }
+        let blank_res = try {
+            let _ = dev_cold(move blank_tc_plan, out, move blank_tc_req, pub_test_hash(4))?
+            "ok"
+        } catch {
+            blood.dev.BackendFault.InvalidIr(_) => "invalid"
+            err => fail err
+        }
+        assert blank_res == "invalid"
+        assert !(std.sys.Fs.exists(cache) ?? false)
+
+        let missing_req = pub_test_cold_request(
+            "aarch64-apple-darwin", cache, missing_cc, "fixture", emitter,
+        )
+        let missing_plan = DevPlan.Projected {
+            objects: [], directory: DevDirectory { provider: pub_test_hash(1) },
+        }
+        let missing_res = try {
+            let _ = dev_cold(move missing_plan, out, move missing_req, pub_test_hash(5))?
+            "ok"
+        } catch {
+            blood.dev.BackendFault.Io(_) => "io"
+            err => fail err
+        }
+        assert missing_res == "io"
+        assert !(std.sys.Fs.exists(cache) ?? false)
+
+        let bin_dir = "$root/bin"
+        let dev_no_ld = "$root/dev_no_ld"
+        std.sys.Fs.make_dir_all(bin_dir)?
+        std.sys.Fs.make_dir_all("$dev_no_ld/usr/bin")?
+        std.sys.Fs.make_dir_all("$dev_no_ld/SDKs/MacOSX.sdk")?
+        let clang = "$bin_dir/clang"
+        pub_test_write_mode(clang, "#!/bin/sh\n# clang\n", 0o755)?
+        blood.drive_core.host_setenv("DEVELOPER_DIR", dev_no_ld)
+        let no_ld_req = pub_test_cold_request(
+            "aarch64-apple-darwin", cache, clang, "fixture", emitter,
+        )
+        let no_ld_plan = DevPlan.Projected {
+            objects: [], directory: DevDirectory { provider: pub_test_hash(1) },
+        }
+        let no_ld_res = try {
+            let _ = dev_cold(move no_ld_plan, out, move no_ld_req, pub_test_hash(6))?
+            "ok"
+        } catch {
+            blood.dev.BackendFault.Io(_) => "io"
+            err => fail err
+        }
+        assert no_ld_res == "io"
+        assert !(std.sys.Fs.exists(cache) ?? false)
+    }
+}

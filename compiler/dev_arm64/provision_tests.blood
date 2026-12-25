@@ -938,18 +938,37 @@ test "shrink_zero_and_flush flushes the full new image extent" {
     assert zt_shrink == 96u64 && fl_shrink == mach.size + 96u64
 }
 
-test "provider cache recipe versions bumped to v2 for the scrubbed environment" {
-    assert DEV_ABI == "blood.dev.arm64.program.v2"
+test "provider cache recipe versions bumped to v3 for bound toolchain and linker identity" {
+    assert DEV_ABI == "blood.dev.arm64.program.v3"
     let current_exports: Vec<str> = ["blood_dev_run"]
     let current = module_key(dummy_runtime_plan("hash", current_exports), "ir")
+    assert current.len == 64
     let legacy_exports: Vec<str> = ["blood_dev_run"]
     let legacy_plan = dummy_runtime_plan("hash", legacy_exports)
-    let legacy = std.hash.Blake3.derive_key("blood.dev.arm64.provider.object.v1")
-    hash_input(mut legacy, legacy_plan.toolchain)
-    hash_input(mut legacy, legacy_plan.clang)
-    hash_input(mut legacy, legacy_plan.flags)
-    legacy.update(std.bytes.of_str("ir"))
-    let legacy_hex = std.enc.hex_32(legacy.finish())
-    assert current != legacy_hex
-    assert current.len == 64u64
+    for domain in [
+        "blood.dev.arm64.provider.object.v1",
+        "blood.dev.arm64.provider.object.v2",
+    ] {
+        let legacy = std.hash.Blake3.derive_key(domain)
+        hash_input(mut legacy, legacy_plan.toolchain)
+        hash_input(mut legacy, legacy_plan.clang)
+        hash_input(mut legacy, legacy_plan.flags)
+        legacy.update(std.bytes.of_str("ir"))
+        assert current != std.enc.hex_32(legacy.finish())
+    }
+    let src_a = fixture_runtime_source()
+    src_a.dependencies = [1]
+    let src_b = fixture_runtime_source()
+    src_b.dependencies = [2]
+    let plan_a = runtime_plan(move src_a, "cc", "tc")?
+    let plan_b = runtime_plan(move src_b, "cc", "tc")?
+    assert plan_a.hash.len == 64 && plan_a.hash != plan_b.hash
+    assert module_key(plan_a, "ir") == module_key(plan_b, "ir")
+    let split_one = fixture_runtime_source()
+    split_one.helpers = ["ab"]
+    let split_two = fixture_runtime_source()
+    split_two.helpers = ["a", "b"]
+    let one_plan = runtime_plan(move split_one, "cc", "tc")?
+    let two_plan = runtime_plan(move split_two, "cc", "tc")?
+    assert one_plan.hash != two_plan.hash
 }
