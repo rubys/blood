@@ -307,7 +307,7 @@ test "Image opens a database's bytes, and hands them back with its changes" {
             assert sql.scalar<str>("SELECT body FROM notes", [])? == "filed"
         }
         // Not a database.
-        let refused: bool = try { provide { Image(b"not a database", .{}) } { false } } catch { _ => true }
+        let refused: bool = (try { provide { Image(b"not a database", .{}) } { () } }) is .Err(_)
         assert refused
     }
 }
