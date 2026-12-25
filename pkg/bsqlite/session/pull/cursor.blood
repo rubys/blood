@@ -55,6 +55,48 @@ priv fn cursor_next_lits(mut ic: IndexCursor, mut p: Pager, use_bound: bool, bou
     if use_bound { ic.next(mut p, bound.view_of())? } else { ic.next(mut p, q_lits)? }
 }
 
+priv fn cursor_prev_lits(
+    mut ic: IndexCursor,
+    mut p: Pager,
+    plan: IndexPlan,
+    use_bound: bool,
+    bound: std.bytes.Bytes,
+    q_lits: [u8],
+) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    if use_bound {
+        ic.prev(mut p, plan, bound.view_of())?
+    } else {
+        ic.prev(mut p, plan, q_lits)?
+    }
+}
+
+/// Rejects duplicate rowids during an ordered secondary-index pull scan.
+/// Keeps the first rowid inline so a single-step fetch allocates nothing.
+priv fn record_ordered_rowid(
+    mut c: ReadCursor,
+    hash_key: std.crypto.SipKey,
+    cap: u64,
+    rowid: i64,
+) fails { Error } {
+    if cap <= 1 { return }
+    let key = rowid.to_u64()
+    if c.seen_rowids.len() == 0 {
+        if c.seen_first is .Some(prev) {
+            if prev == key { fail Error.Corrupt }
+            let m: std.SecureMap<u64, ()> = std.SecureMap.with_key<u64, ()>(hash_key)
+            m.insert(prev, ())
+            m.insert(key, ())
+            c.seen_rowids.push(move m)
+        } else {
+            c.seen_first = .Some(key)
+        }
+        return
+    }
+    let before = c.seen_rowids[0].len()
+    c.seen_rowids[0].insert(key, ())
+    if c.seen_rowids[0].len() == before { fail Error.Corrupt }
+}
+
 priv fn read_cursor_entry(mut ic: IndexCursor, mut p: Pager, u: u64, i: u64, eff: IndexPlan,
                           use_bound: bool, bound: std.bytes.Bytes, q_lits: [u8],
                           save_key: bool, mut idx_key: std.bytes.Bytes, mut rec: Rec,
@@ -92,10 +134,15 @@ priv fn read_cursor_entry(mut ic: IndexCursor, mut p: Pager, u: u64, i: u64, eff
 /// modified tree re-opens and scans strictly past the last visited entry.
 priv fn ensure_index_current(mut p: Pager, schema: Schema, root: u32, q_lits: [u8], mut c: ReadCursor) needs { std.sys.Fs } fails { Error } {
     if c.mutation == .Some(p.mutation) || c.ordered.len() == 0 { return }
+    // A same-connection write may delete and reinsert a rowid ahead of the cursor.
+    c.seen_first = .None
+    c.seen_rowids.clear()
     let ph = c.ordered[0].phase
     let was_borrowed = c.ordered[0].borrowed
+    let rev = c.source.index_order is .Reverse
+    let seek: Option<IndexPlan> = if rev { .None } else { phase_seek(c.source.index, ph) }
     if c.ordered[0].frames.len() == 0 {
-        c.ordered[0].reopen(p, root, phase_seek(c.source.index, ph), was_borrowed, ph)
+        c.ordered[0].reopen(p, root, seek, was_borrowed, ph)
         c.mutation = .Some(p.mutation)
         return
     }
@@ -106,17 +153,20 @@ priv fn ensure_index_current(mut p: Pager, schema: Schema, root: u32, q_lits: [u
     }
     let top = c.ordered[0].frames.len() - 1
     let last_at = c.ordered[0].frames[top].at
-    if last_at == 0 {
-        c.ordered[0].reopen(p, root, phase_seek(c.source.index, ph), was_borrowed, ph)
+    let count = c.ordered[0].frames[top].layout.count
+    if (!rev && last_at == 0) || (rev && last_at == count) {
+        c.ordered[0].reopen(p, root, seek, was_borrowed, ph)
         c.mutation = .Some(p.mutation)
         return
     }
+    let prev_idx = if rev { last_at } else { last_at - 1 }
+    if prev_idx >= count { fail Error.Corrupt }
     let .Some(keys) = index_cursor_keys(schema, c.source) else { p.err_primary = ABI_BUSY; fail Error.Busy }
     let u = usable(p)
     let prev_vals: Vec<OwnedVal> = []
     if c.ordered[0].frames[top].bytes.len() > 0 {
         let page = c.ordered[0].frames[top].bytes.view_range(0, u)
-        let cell = index_cell(page, c.ordered[0].frames[top].layout, last_at - 1)?
+        let cell = index_cell(page, c.ordered[0].frames[top].layout, prev_idx)?
         let is_clustered: bool = c.source.index is .Some(ip) && ip.tail is .Clustered
         if cell.local == cell.total {
             decode_owned(page[cell.payload_off..(cell.payload_off + cell.local)], keys.len(), mut prev_vals)?
@@ -134,13 +184,24 @@ priv fn ensure_index_current(mut p: Pager, schema: Schema, root: u32, q_lits: [u
     }
     if c.idx_key.len() != 0 { c.idx_key.clear() }
     if prev_vals.len() < keys.len() { fail Error.Corrupt }
-    c.ordered[0].reopen(p, root, phase_seek(c.source.index, ph), was_borrowed, ph)
+    c.ordered[0].reopen(p, root, seek, was_borrowed, ph)
     c.ordered[0].no_shortcut = true
     defer { c.ordered[0].no_shortcut = false }
     let rec = Rec { types: [], offs: [], body: 0 }
     loop {
-        let .Some(i) = cursor_next_lits(mut c.ordered[0], mut p, c.use_bound_lits, c.bound_lits, q_lits)? else {
-            if c.source.index is .Some(plan) && c.ordered[0].advance_phase(p, plan) { continue }
+        let stepped = if rev {
+            let .Some(plan) = c.source.index else { fail Error.Corrupt }
+            cursor_prev_lits(
+                mut c.ordered[0], mut p, plan_for_phase(plan, ph), c.use_bound_lits,
+                c.bound_lits, q_lits,
+            )?
+        } else {
+            cursor_next_lits(mut c.ordered[0], mut p, c.use_bound_lits, c.bound_lits, q_lits)?
+        }
+        let .Some(i) = stepped else {
+            if !rev && c.source.index is .Some(plan) && c.ordered[0].advance_phase(p, plan) {
+                continue
+            }
             c.resume = .End
             break
         }
@@ -153,8 +214,8 @@ priv fn ensure_index_current(mut p: Pager, schema: Schema, root: u32, q_lits: [u
                 let cell = index_cell(page, h, i)?
                 if cell.local == cell.total {
                     let ord = index_record_cmp(page[cell.payload_off..(cell.payload_off + cell.local)], keys.view_of(), prev_vals.view_of(), mut rec)?
-                    if ord is .Greater {
-                        c.ordered[0].frames[d].at = i
+                    if (rev && ord is .Less) || (!rev && ord is .Greater) {
+                        c.ordered[0].frames[d].at = if rev { i + 1 } else { i }
                         c.ordered[0].frames[d].child_next = false
                         break
                     }
@@ -196,8 +257,8 @@ priv fn ensure_index_current(mut p: Pager, schema: Schema, root: u32, q_lits: [u
                 index_record_cmp(c.tmp.view_of(), keys.view_of(), prev_vals.view_of(), mut rec)?
             }
         }
-        if ord is .Greater {
-            c.ordered[0].frames[d].at = i
+        if (rev && ord is .Less) || (!rev && ord is .Greater) {
+            c.ordered[0].frames[d].at = if rev { i + 1 } else { i }
             c.ordered[0].frames[d].child_next = false
             break
         }
@@ -214,14 +275,24 @@ priv fn pull_index(mut p: Pager, schema: Schema, q: Query, args: RowArgs, t: Tab
     let idx_root = if c.source.index is .Some(plan) { plan.root } else { t.root }
     ensure_index_current(mut p, schema, idx_root, q_lits, mut c)?
     if c.resume is .End { return false }
-    let .Some(i) = cursor_next_lits(mut c.ordered[0], mut p, c.use_bound_lits, c.bound_lits, q_lits)? else {
-        if c.source.index is .Some(plan) {
-            if c.ordered[0].advance_phase(p, plan) {
-                c.idx_key.clear()
-                return false
+    let rev = c.source.index_order is .Reverse
+    let stepped = if rev {
+        let .Some(plan) = c.source.index else { fail Error.Corrupt }
+        let eff_rev = plan_for_phase(plan, c.ordered[0].phase)
+        cursor_prev_lits(
+            mut c.ordered[0], mut p, eff_rev, c.use_bound_lits, c.bound_lits, q_lits,
+        )?
+    } else {
+        cursor_next_lits(mut c.ordered[0], mut p, c.use_bound_lits, c.bound_lits, q_lits)?
+    }
+    let .Some(i) = stepped else {
+        if !rev {
+            if c.source.index is .Some(plan) {
+                if c.ordered[0].advance_phase(p, plan) {
+                    c.idx_key.clear()
+                    return false
+                }
             }
-            c.resume = .End
-            return false
         }
         c.resume = .End
         return false
@@ -342,17 +413,32 @@ priv fn pull_index(mut p: Pager, schema: Schema, q: Query, args: RowArgs, t: Tab
         mut c.ordered[0], mut p, u, i, eff, c.use_bound_lits, c.bound_lits, q_lits,
         save_key, mut c.idx_key, mut c.buf.rec, slots_view, mut c.target,
     )?
-    if ord is .Greater {
-        if c.ordered[0].advance_phase(p, plan) { c.idx_key.clear() }
-        else { c.resume = .End }
-        return false
+    if rev {
+        if ord is .Less { c.resume = .End; return false }
+        if ord is .Greater { fail Error.Corrupt }
+    } else {
+        if ord is .Greater {
+            if c.ordered[0].advance_phase(p, plan) { c.idx_key.clear() }
+            else { c.resume = .End }
+            return false
+        }
+        if ord is .Less { fail Error.Corrupt }
     }
-    if ord is .Less { fail Error.Corrupt }
     if id is .Some(key) {
         // A plan may have dropped a rowid bound from its filter; its range enforces it.
         if key < c.walk.range.lo || key > c.walk.range.hi { return false }
+        let ord_cap: Option<u64> = match c.source.index_order {
+            .Unordered => .None,
+            .Forward(cap) | .Reverse(cap) => .Some(cap),
+        }
+        if ord_cap is .Some(cap) {
+            record_ordered_rowid(mut c, p.hash_key, cap, key)?
+            c.ordered_hits += 1
+            if c.ordered_stale && c.ordered_hits >= cap { fail Error.Corrupt }
+        }
+        let prev_skip = c.skip
         let allow_fast = p.fast_paths
-        return match seek_local_rowid(mut p, t.root, key)? {
+        let emitted = match seek_local_rowid(mut p, t.root, key)? {
             .Missing => fail Error.Corrupt,
             .Local(payload) => {
                 if allow_fast && c.fast.count != 0 && c.skip == 0 {
@@ -369,6 +455,11 @@ priv fn pull_index(mut p: Pager, schema: Schema, q: Query, args: RowArgs, t: Tab
                             mut c.buf.rec, mut c.buf.bytes, mut c.skip, mut c.tmp, mut cells, sql)?
             }
         }
+        if ord_cap is .Some(cap) && !emitted && c.skip == prev_skip {
+            c.ordered_stale = true
+            if c.ordered_hits >= cap { fail Error.Corrupt }
+        }
+        return emitted
     }
     let record = primary_hit(mut p, t, c.primary, c.target, mut c.buf)?
     pull_record(mut p, q, args, t, c.buf.page.view_range(0, u), record, mut c.buf.rec, mut c.buf.bytes, mut c.skip, mut c.tmp, mut cells, sql)?

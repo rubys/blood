@@ -509,3 +509,276 @@ test "match_keys_order_limit accepts explicit and implicit rowid tiebreakers" {
         )?.0 == "2\n3\n"
     }
 }
+
+test "prepared index-ordered LIMIT streams lazily in both directions across writes and corruption" {
+    provide { std.sys.MemFs } {
+        let path = "/order_limit_stream.db"
+        {
+            let db = Database.open_writer(path, "")?
+            defer Database.close(move db)
+            let _ = db.exec(
+                "PRAGMA page_size = 512;
+                 CREATE TABLE items(id INTEGER PRIMARY KEY, ts INT NOT NULL, v TEXT NOT NULL);
+                 CREATE INDEX items_ts ON items(ts);
+                 CREATE INDEX items_ts_d ON items(ts DESC);
+                 CREATE TABLE tied(id INTEGER PRIMARY KEY, grp INT NOT NULL, ts INT NOT NULL);
+                 CREATE INDEX tied_gt ON tied(grp, ts);
+                 CREATE TABLE empty_t(id INTEGER PRIMARY KEY, ts INT NOT NULL);
+                 CREATE INDEX empty_ts ON empty_t(ts);
+                 CREATE TABLE ov_t(id INTEGER PRIMARY KEY, k TEXT NOT NULL);
+                 CREATE INDEX ov_k ON ov_t(k);
+                 BEGIN;",
+            )?
+            for i in 1i64..=300i64 {
+                let ts = (i * 137) % 300 + 1
+                let _ = db.exec(
+                    "INSERT INTO items VALUES ($i, $ts, 'row-payload-value-for-paging');",
+                )?
+            }
+            for i in 1i64..=15i64 {
+                let ts = ((i - 1) / 3) + 1
+                let _ = db.exec("INSERT INTO tied VALUES ($i, 1, $ts);")?
+            }
+            let _ = db.exec("COMMIT;")?
+        }
+
+        // First-step page requests stay flat as LIMIT grows from 1 to 200, with 0 seen-map allocs.
+        {
+            let ro1 = Database.open(path)?
+            defer Database.close(move ro1)
+            let ro2 = Database.open(path)?
+            defer Database.close(move ro2)
+            let sql_desc = "SELECT id, ts, v FROM items WHERE ts > 0 ORDER BY ts DESC LIMIT ?"
+            let (r_1, id_1, idx_1, m_1) = order_limit_first_step_reqs(mut ro1, sql_desc, 1)?
+            let (r_200, id_200, idx_200, m_200) =
+                order_limit_first_step_reqs(mut ro2, sql_desc, 200)?
+            assert idx_1
+            assert idx_200
+            assert id_1 == id_200
+            assert r_1 == r_200
+            assert m_1 == 0
+            assert m_200 == 0
+
+            let sql_asc = "SELECT id, ts, v FROM items WHERE ts > 0 ORDER BY ts ASC LIMIT ?"
+            let ro3 = Database.open(path)?
+            defer Database.close(move ro3)
+            let ro4 = Database.open(path)?
+            defer Database.close(move ro4)
+            let (a_1, aid_1, aidx_1, am_1) = order_limit_first_step_reqs(mut ro3, sql_asc, 1)?
+            let (a_200, aid_200, aidx_200, am_200) =
+                order_limit_first_step_reqs(mut ro4, sql_asc, 200)?
+            assert aidx_1
+            assert aidx_200
+            assert aid_1 == aid_200
+            assert a_1 == a_200
+            assert am_1 == 0
+            assert am_200 == 0
+
+            // Literal LIMIT, OFFSET, LIMIT 0, LIMIT -1, empty table, and rebind all work.
+            assert fs_prepared(
+                mut ro1, "SELECT id FROM items WHERE ts > 0 ORDER BY ts DESC LIMIT 0", [],
+            )? == ""
+            assert fs_prepared(
+                mut ro1, "SELECT id FROM empty_t WHERE ts > 0 ORDER BY ts DESC LIMIT 5", [],
+            )? == ""
+            let (ref_off, _) = isp_query_tsv(
+                mut ro1,
+                "SELECT id, ts FROM items NOT INDEXED WHERE ts > 0
+                 ORDER BY ts DESC LIMIT 5 OFFSET 7",
+            )?
+            assert fs_prepared(
+                mut ro1,
+                "SELECT id, ts FROM items WHERE ts > 0 ORDER BY ts DESC LIMIT 5 OFFSET 7",
+                [],
+            )? == ref_off
+            // Combined #2659 + #3079 + DESC index + LIMIT > probe_budget fallback.
+            assert fs_prepared(
+                mut ro1,
+                "SELECT id FROM tied WHERE grp = 1 ORDER BY ts DESC, id DESC LIMIT 4",
+                [],
+            )? == "15\n14\n13\n12\n"
+            assert fs_prepared(
+                mut ro1,
+                "SELECT id FROM tied WHERE grp = 1 ORDER BY ts ASC, id ASC LIMIT 4",
+                [],
+            )? == "1\n2\n3\n4\n"
+            assert fs_prepared(
+                mut ro1,
+                "SELECT id FROM items INDEXED BY items_ts_d WHERE ts <= 3 ORDER BY ts ASC LIMIT 3",
+                [],
+            )? == fs_prepared(
+                mut ro1,
+                "SELECT id FROM items NOT INDEXED WHERE ts <= 3 ORDER BY ts ASC LIMIT 3",
+                [],
+            )?
+            // Reverse index scan yields descending rowids on ties (matching SQLite 3.55.0).
+            assert fs_prepared(
+                mut ro1, "SELECT id FROM tied WHERE grp = 1 ORDER BY ts DESC LIMIT 3", [],
+            )? == "15\n14\n13\n"
+            // LIMIT exceeding probe_budget falls back cleanly to exact results.
+            let (ref_all, _) = isp_query_tsv(
+                mut ro1, "SELECT id FROM items NOT INDEXED WHERE ts > 0 ORDER BY ts DESC LIMIT 290",
+            )?
+            assert fs_prepared(
+                mut ro1, "SELECT id FROM items WHERE ts > 0 ORDER BY ts DESC LIMIT 290", [],
+            )? == ref_all
+
+            // Reset and rebind LIMIT and WHERE across executions on one statement.
+            let st_rb = ro1.prepare(
+                "SELECT id FROM tied WHERE grp = 1 AND ts <= ?1 ORDER BY ts DESC, id DESC LIMIT ?2",
+            )?
+            let rb_res = try {
+                st_rb.bind(1, .Int(2))?
+                st_rb.bind(2, .Int(2))?
+                assert st_rb.step(mut ro1)? == .Row
+                assert test_integer(st_rb, 0)? == 6
+                assert st_rb.step(mut ro1)? == .Row
+                assert test_integer(st_rb, 0)? == 5
+                assert st_rb.step(mut ro1)? == .Done
+                st_rb.reset(mut ro1)?
+                st_rb.bind(1, .Int(1))?
+                st_rb.bind(2, .Int(1))?
+                assert st_rb.step(mut ro1)? == .Row
+                assert test_integer(st_rb, 0)? == 3
+                assert st_rb.step(mut ro1)? == .Done
+            }
+            checked_finish(move st_rb, mut ro1)?
+            rb_res?
+
+            // fast_paths 0 and 1 match identically on the prepared path.
+            let _ = ro1.exec("PRAGMA bsqlite_fast_paths = 0;")?
+            assert fs_prepared(
+                mut ro1, "SELECT id FROM tied WHERE grp = 1 ORDER BY ts DESC LIMIT 3", [],
+            )? == "15\n14\n13\n"
+        }
+
+        // Resuming a reverse ordered pull across same-connection inserts, deletes, and re-inserts.
+        {
+            let rw = Database.open_writer(path, "")?
+            defer Database.close(move rw)
+            let st = rw.prepare(
+                "SELECT id, ts FROM items WHERE ts > 0 ORDER BY ts DESC LIMIT 200",
+            )?
+            let mut_res = try {
+                let prev_ts = std.i64.MAX
+                let prev_id = std.i64.MAX
+                let count: i64 = 0
+                while count < 100 && st.step(mut rw)? == .Row {
+                    let id = test_integer(st, 0)?
+                    let ts = test_integer(st, 1)?
+                    assert ts < prev_ts || (ts == prev_ts && id < prev_id)
+                    if count == 0 || count == 25 || count == 60 {
+                        // Delete the just-yielded row, reinsert its rowid ahead, and insert nearby.
+                        let _ = rw.exec("DELETE FROM items WHERE id = $id;")?
+                        let _ = rw.exec("INSERT INTO items VALUES ($id, 0, 'moved');")?
+                        let new_id = 1000 + count
+                        let _ = rw.exec("INSERT INTO items VALUES ($new_id, 1, 'inserted');")?
+                    }
+                    prev_ts = ts
+                    prev_id = id
+                    count += 1
+                }
+                assert count == 100
+            }
+            checked_finish(move st, mut rw)?
+            mut_res?
+            // Overflow index keys survive a mid-scan write in reverse order.
+            for i in 0..16 {
+                let key: Vec<u8> = Vec.filled(600, 0x6du8)
+                key[0] = (0x61 + i).to_u8()
+                ix_exec_param(mut rw, "INSERT INTO ov_t VALUES (?1, ?2)", [
+                    .Int((i + 1).to_i64()),
+                    .Text(move key),
+                ])?
+            }
+            let st_ov = rw.prepare(
+                "SELECT id FROM ov_t WHERE k > 'a' ORDER BY k DESC LIMIT 5",
+            )?
+            let ov_res = try {
+                assert st_ov.step(mut rw)? == .Row
+                assert test_integer(st_ov, 0)? == 16
+                let _ = rw.exec("DELETE FROM ov_t WHERE id = 16;")?
+                let _ = rw.exec("DELETE FROM ov_t WHERE id = 15;")?
+                assert st_ov.step(mut rw)? == .Row
+                assert test_integer(st_ov, 0)? == 14
+            }
+            checked_finish(move st_ov, mut rw)?
+            ov_res?
+        }
+
+        // Fallible projection stays off ordered pull and still raises IntegerOverflow.
+        {
+            let db = Database.open_writer("/order_limit_fallible.db", "")?
+            defer Database.close(move db)
+            let _ = db.exec(
+                "CREATE TABLE ovf(k INT, v INT);
+                 CREATE INDEX ovf_k ON ovf(k);
+                 INSERT INTO ovf VALUES (2, -9223372036854775808), (1, 7), (3, 9);",
+            )?
+            assert (try fs_prepared(
+                mut db,
+                "SELECT abs(v) FROM ovf INDEXED BY ovf_k WHERE k > 0 ORDER BY k DESC LIMIT 1",
+                [],
+            )) is .Err(.IntegerOverflow)
+        }
+
+        // Corrupt duplicate rowid and stale index entry at LIMIT cap fail Corrupt on prepared pull.
+        {
+            let w = Database.open_writer("/order_limit_dup.db", "")?
+            defer Database.close(move w)
+            let _ = w.exec(
+                "PRAGMA page_size = 512;
+                 CREATE TABLE td(id INTEGER PRIMARY KEY, a INT, b INT);
+                 CREATE INDEX ixd ON td(a, b);
+                 INSERT INTO td VALUES (1, 1, 10), (2, 1, 20);",
+            )?
+        }
+        let droot = isp_index_root("/order_limit_dup.db", "ixd")?
+        let dimg = std.sys.Fs.read("/order_limit_dup.db")?
+        let drows: Vec<WriteRow> = [
+            WriteRow { id: 1, vals: [.Int(1), .Int(10)] },
+            WriteRow { id: 1, vals: [.Int(1), .Int(20)] },
+        ]
+        pack_tree(mut dimg, 512, droot, .Index, drows, [], [0, 1, -2])?
+        std.sys.Fs.write("/order_limit_dup.db", dimg)?
+        {
+            let ro = Database.open("/order_limit_dup.db")?
+            defer Database.close(move ro)
+            assert isp_step_is_corrupt(
+                mut ro, "SELECT id FROM td INDEXED BY ixd WHERE a = 1 ORDER BY b DESC LIMIT 2",
+            )
+            assert isp_step_is_corrupt(
+                mut ro, "SELECT id FROM td INDEXED BY ixd WHERE a = 1 ORDER BY b ASC LIMIT 2",
+            )
+        }
+
+        {
+            let w = Database.open_writer("/order_limit_stale.db", "")?
+            defer Database.close(move w)
+            let _ = w.exec(
+                "CREATE TABLE ts(id INTEGER PRIMARY KEY, a TEXT, b INT);
+                 CREATE INDEX ixs ON ts(a, b);
+                 INSERT INTO ts VALUES (1, 'k001', 100), (2, 'k001', 90), (3, 'k001', 80);",
+            )?
+        }
+        let sroot = jp_table_root("/order_limit_stale.db", "ts")?
+        let simg = std.sys.Fs.read("/order_limit_stale.db")?
+        let sleaves: Vec<u32> = []
+        jp_collect_table_leaves(simg.view_of(), sroot, mut sleaves)?
+        assert jp_patch_in_pages(
+            mut simg, sleaves.view_of(), [0x6bu8, 0x30u8, 0x30u8, 0x31u8, 100u8], 3, 0x32u8,
+        ) == 1
+        std.sys.Fs.write("/order_limit_stale.db", simg)?
+        {
+            let ro = Database.open("/order_limit_stale.db")?
+            defer Database.close(move ro)
+            assert isp_step_is_corrupt(
+                mut ro, "SELECT id FROM ts WHERE a = 'k001' ORDER BY b DESC LIMIT 2",
+            )
+            // When total matching entries are below cap, stale rows are skipped like db.query.
+            assert fs_prepared(
+                mut ro, "SELECT id FROM ts WHERE a = 'k001' ORDER BY b DESC LIMIT 10", [],
+            )? == "2\n3\n"
+        }
+    }
+}

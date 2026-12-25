@@ -401,7 +401,8 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
     // off the direct pull path and let `probe_physical_index` hand sorted,
     // deduplicated rowids to the pull cursor (falling back to a lazy table pull
     // if an unforced probe hits `probe_budget`), avoiding eager `MAX_RETAINED` buffering.
-    let want_pull = mode.pull && mode.depth == 0 && q.stream && ids.len == 0 && !q.has_per_row_sub
+    let pull_base = mode.pull && mode.depth == 0 && ids.len() == 0 && !q.has_per_row_sub
+    let want_pull = pull_base && q.stream
     let can_pull = want_pull && !(q.row_order is .Some && index is .Some)
     // A prepared read binds its cursor source once. Nested results still
     // need the execution scope, so they describe only.
@@ -421,13 +422,36 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
         }
     }
     let run_ids: [u64] = if empty_ids.len() > 0 { empty_ids.view_of() } else { ids }
-    if can_pull {
+    let ordered_pull: IndexScanOrder = if env.pass is .Execute && pull_base && !q.stream &&
+        run_ids.len() == 0 && t.root >= 2 && !t.without_rowid && q.order.len() > 0 &&
+        index is .Some(ix) && ix.tail is .Rowid {
+        let base_cap: u64 = if q.sources[0].hint is .Force {
+            MAX_INDEX_IDS
+        } else {
+            probe_budget(p)
+        }
+        match trim_index_order(s, q, t, ix, base_cap) {
+            .Some((cap, true)) => .Reverse(cap),
+            .Some((cap, false)) => .Forward(cap),
+            .None => .Unordered,
+        }
+    } else {
+        .Unordered
+    }
+    if can_pull || !(ordered_pull is .Unordered) {
         let table: Option<u64> = if t.root > 1 { s.table_index(q.sources[0].name) } else { .None }
-        rel.pull = .Some(ScanSpec { root: t.root, table, index })
+        rel.pull = .Some(ScanSpec { root: t.root, table, index, index_order: ordered_pull })
         q.stream = false
         q.need_cmp = q.need
         q.resident = resident_slots(q, t)
-        return Outcome { rows: 0, plan: if t.root == 0 { .NoTable } else { .TableScan }, peak_rows: 0 }
+        let plan: Plan = if !(ordered_pull is .Unordered) && index is .Some(ix) {
+            index_plan(ix)
+        } else if t.root == 0 {
+            .NoTable
+        } else {
+            .TableScan
+        }
+        return Outcome { rows: 0, plan, peak_rows: 0 }
     }
     if mode.destination is .Typed {
         q.stream = false

@@ -1,10 +1,25 @@
 namespace bsqlite
 
+/// Index traversal order proven to satisfy a query's `ORDER BY ... LIMIT`.
+/// Carries `limit + offset` so the pull cursor tracks duplicate rowids and
+/// stale-entry truncation within that window.
+@derive(Copy, Eq)
+priv enum IndexScanOrder {
+    Unordered,
+    Forward(u64),
+    Reverse(u64),
+}
+
 /// Captured by the regular binder only for a caller-driven row source. A
 /// SELECT on an empty table and a non-SELECT control returning no columns
 /// are distinct. Neither invents an initial row.
 @derive(Copy)
-priv struct ScanSpec { priv table: Option<u64>, priv index: Option<IndexPlan>, priv root: u32 }
+priv struct ScanSpec {
+    priv table: Option<u64>,
+    priv index: Option<IndexPlan>,
+    priv root: u32,
+    priv index_order: IndexScanOrder = .Unordered,
+}
 
 @derive(Copy)
 priv enum ScanResume { Singleton, Ordered, Point(i64), Rowids, Index, End, Stored, Flat }
@@ -55,6 +70,10 @@ priv struct ReadCursor {
     priv fast: FastRange = FastRange {},
     priv fields: LocalFields = LocalFields.empty(),
     priv clocked_query: Vec<Query> = [],
+    priv seen_first: Option<u64> = .None,
+    priv seen_rowids: Vec<std.SecureMap<u64, ()>> = [],
+    priv ordered_hits: u64 = 0,
+    priv ordered_stale: bool = false,
 }
 
 priv fn idle_walk() -> TableCursor {
@@ -159,7 +178,11 @@ priv fn read_cursor(p: Pager, schema: Schema, move q: Query, move rel: Relation)
     }
     if rel.rowids.len() > 0 { c.rowids = move rel.rowids }
     start_cursor(p, schema, rel.storage.view_of(), q, q.filter, [], mut c)?
-    if c.resume is .Index && src.index is .Some(ix) {
+    if !(src.index_order is .Unordered) && !(c.resume is .Index | .Point | .End) {
+        fail Error.Corrupt
+    }
+    // Keep the filter intact for ordered pulls so stale index entries fail Corrupt.
+    if c.resume is .Index && src.index is .Some(ix) && src.index_order is .Unordered {
         strip_cursor_index_eq(schema, src, rel.storage.view_of(), ix, mut q)?
         if p.fast_paths { c.fast = range_projection(q, src, schema) }
     }
@@ -183,6 +206,10 @@ priv fn start_cursor(p: Pager, schema: Schema, cols: [ColSpec], q: Query, narrow
     c.usable = usable(p)
     c.mutation = .Some(p.mutation)
     c.clocked_query = []
+    c.seen_first = .None
+    c.seen_rowids.clear()
+    c.ordered_hits = 0
+    c.ordered_stale = false
     if c.source.root == 0 { c.resume = .Singleton }
     else { open_scan(p, schema, cols, q, narrow, values, mut c)? }
 }
@@ -217,10 +244,11 @@ priv fn open_scan(p: Pager, schema: Schema, cols: [ColSpec], q: Query, narrow: O
             c.primary = k.terms.clone()
         }
         let eff = plan_for_phase(active, 0)
+        let seek: Option<IndexPlan> = if src.index_order is .Reverse { .None } else { .Some(eff) }
         if c.ordered.len() == 0 {
-            c.ordered.push(IndexCursor.open_borrowed(p, active.root, .Some(eff)))
+            c.ordered.push(IndexCursor.open_borrowed(p, active.root, seek))
         } else {
-            c.ordered[0].reopen(p, active.root, .Some(eff), true, 0)
+            c.ordered[0].reopen(p, active.root, seek, true, 0)
         }
         c.idx_key.clear()
         c.resume = .Index
@@ -501,6 +529,7 @@ priv struct PlanHead { priv narrow: Option<ExprId>, priv source: ScanSpec, priv 
 /// Every other prepared read keeps the general per-execution binder.
 priv fn select_plan(mut q: Query, pull: Option<ScanSpec>, storage: [ColSpec], schema: Schema) -> Option<PlanHead> fails { Error } {
     let .Some(source) = pull else { return .None }
+    if !(source.index_order is .Unordered) { return .None }
     if q.subqueries.len() > 0 || q.ctes.len() > 0 || q.arms.len() > 0 || q.bounds.len() > 0 { return .None }
     if q.has_agg || has_win(q) || q.order.len() > 0 || q.having is .Some || q.sources.len() > 1 { return .None }
     let narrow = q.filter
@@ -615,8 +644,10 @@ priv fn operand_budget(q: Query, values: [OwnedVal]) fails { Error } {
 /// changes, and `stop_frame` discards everything derived here.
 priv fn start_frame(p: Pager, schema: Schema, plan: SelectPlan, values: [OwnedVal], mut c: ReadCursor) fails { Error } {
     operand_budget(plan.query, values)?
+    if !(plan.source.index_order is .Unordered) { fail Error.Corrupt }
     c.source.table = plan.source.table
     c.source.root = plan.source.root
+    c.source.index_order = .Unordered
     if plan.source.index is .Some { c.source.index = plan.source.index }
     else if c.source.index is .Some { c.source.index = .None }
     c.leaf = .None
@@ -654,6 +685,11 @@ priv fn stop_frame(mut c: ReadCursor) {
     c.order_rows.end = 0
     c.order_rows.retained = 0
     c.clocked_query = []
+    c.source.index_order = .Unordered
+    c.seen_first = .None
+    c.seen_rowids = []
+    c.ordered_hits = 0
+    c.ordered_stale = false
 }
 
 /// The connection's frame, created by its first bound execution.
