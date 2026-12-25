@@ -411,9 +411,14 @@ priv fn pool_over_memory(move db: bsqlite.Database, busy_ms: u64, cache_cap: u64
     }
 }
 
-/// The committed bytes of the pool's database. Fails `Transaction` while a transaction is open.
+/// The committed bytes of the pool's database. Fails `Transaction` when called from inside the
+/// caller's own open transaction: the writer it would copy holds uncommitted changes, and waiting
+/// for it would wait on the caller. Another job's transaction is waited for, like any writer.
 priv fn pool_export_image(pool: Pool) -> Vec<u8> needs { std.sys.Fs } fails { sql.Error } {
     if is_poisoned(pool) { fail sql.Error.Transaction }
+    let owner = std.sync.Atomic.load(pool.active_owner, std.sync.Ordering.Acquire)
+    let caller = std.tasks.job_id()
+    if owner != 0u64 && caller != 0u64 && owner == caller { fail sql.Error.Transaction }
     let conn = acquire_writer(pool)?
     let out = try { conn.db.export_image()? } catch { e => {
         release_writer(pool, move conn, false)

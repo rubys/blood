@@ -312,6 +312,47 @@ test "Image opens a database's bytes, and hands them back with its changes" {
     }
 }
 
+/// Inserts a row, asks for a snapshot, then rolls back: fails `AppErr` 1 if the snapshot was
+/// refused with `Transaction`, 2 if it was not.
+priv fn snapshot_inside_tx() -> () needs { sql.Db, Snapshot } fails { sql.Error, AppErr } {
+    sql.tx(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(tq("INSERT INTO todos(title, note, done, ord) VALUES(?, NULL, 0, 1)", [sql.text("uncommitted")]))?
+        let refused = (try Snapshot.image()) is .Err(sql.Error.Transaction)
+        fail AppErr { code: if refused { 1 } else { 2 } }
+    })?
+}
+
+priv fn snapshot_inside_tx_code() -> i64 needs { sql.Db, Snapshot } fails { sql.Error } {
+    try {
+        snapshot_inside_tx()?
+        0
+    } catch {
+        AppErr { code } => code,
+        _ => ?,
+    }
+}
+
+test "Snapshot refuses inside its caller's transaction, and works after the rollback" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        provide { Image([], .{}) } {
+            setup_todos()?
+            assert snapshot_inside_tx_code()? == 1
+            let after: Vec<u8> = Snapshot.image()?
+            provide { Image(after.view_of(), .{}) } {
+                assert sql.scalar<i64>("SELECT count(*) FROM todos WHERE title = 'uncommitted'", [])? == 0
+            }
+        }
+        provide { Open("/tx-snapshot.db", .{}) } {
+            setup_todos()?
+            assert snapshot_inside_tx_code()? == 1
+            let after: Vec<u8> = Snapshot.image()?
+            provide { Image(after.view_of(), .{}) } {
+                assert sql.scalar<i64>("SELECT count(*) FROM todos WHERE title = 'uncommitted'", [])? == 0
+            }
+        }
+    }
+}
+
 test "all six non-Ext sql.Val variants round-trip through Memory and invalid UTF-8 fails Decode" {
     provide { std.sys.Clock.Fixed, std.sys.MemFs } {
         provide { Memory } {
