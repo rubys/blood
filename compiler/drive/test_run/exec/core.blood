@@ -854,6 +854,8 @@ fn k2_observe(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Session, pi
     defer { std.os.remove_all(dir) ?? () }
     let bin = "$dir/${blood.drive_core.runner_bin_name("selected", t.target)}"
     let sources = k2_resolve_bundle_sources(mut disk, owner, pin, mut h, move bundle_sources)
+    let lock_bin = bin.clone()
+    defer { blood.drive_core.link_unlink_publish_lock(lock_bin) }
     if k2_test_objs_cache_dir(disk, h, cold) is .Some(objs_dir) {
         try { k2_emit_cached_test_binary(mut disk, move closed, t, h, objs_dir, cold, native, sources, dir, bin, mut prof, mut phase)? } catch {
             f => fail HostRefusal { text: blood.diag.render_fault(f, .Compact) }
