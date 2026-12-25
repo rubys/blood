@@ -70,6 +70,17 @@ pub fn Database.open_memory_rw() -> Database needs { std.sys.Fs } fails { Error 
     Database.open_memory_rw_with_key(default_hash_key())?
 }
 
+/// The committed bytes of a private database (`open_memory`, `open_memory_rw`), laid out as its
+/// main file would be: what `Database.open_memory` takes back. Fails `Usage` for a file-backed
+/// database, `Transaction` inside a transaction, and `Busy` while a statement yields rows.
+pub fn Database.export_image(mut db: Database) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let none: [u8; 0] = []
+    let _ = export_volume(mut db, mut none)?
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(db.session.pager.memory.bytes.view_of())
+    out.into_vec()
+}
+
 /// Patch only the 12 header bytes that change on a counter/extent-only commit:
 /// change_counter (24..28 BE), page_count (28..32 BE), and version-valid-for
 /// (92..96 BE), matching `encode_head` when `h.rest.count is .Valid`.

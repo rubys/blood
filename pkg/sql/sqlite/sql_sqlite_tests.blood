@@ -279,6 +279,31 @@ test "Memory CRUD, Row derive, scalars, RETURNING, and dialect" {
     }
 }
 
+test "Image opens a database's bytes, and hands them back with its changes" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        let first: Vec<u8> = provide { Image([], .{}) } {
+            sql.exec_script("CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT NOT NULL); INSERT INTO notes(body) VALUES('one')")?
+            Snapshot.image()?
+        }
+        assert first.len() > 0u64
+        let second: Vec<u8> = provide { Image(first.view_of(), .{}) } {
+            assert sql.scalar<i64>("SELECT count(*) FROM notes", [])? == 1
+            sql.exec_script("INSERT INTO notes(body) VALUES('two')")?
+            Snapshot.image()?
+        }
+        provide { Image(second.view_of(), .{}) } {
+            assert sql.scalar<str>("SELECT group_concat(body, ',') FROM notes", [])? == "one,two"
+        }
+        // The first image is untouched by what was done to its copy.
+        provide { Image(first.view_of(), .{}) } {
+            assert sql.scalar<i64>("SELECT count(*) FROM notes", [])? == 1
+        }
+        // Not a database.
+        let refused: bool = try { provide { Image(b"not a database", .{}) } { false } } catch { _ => true }
+        assert refused
+    }
+}
+
 test "all six non-Ext sql.Val variants round-trip through Memory and invalid UTF-8 fails Decode" {
     provide { std.sys.Clock.Fixed, std.sys.MemFs } {
         provide { Memory } {
